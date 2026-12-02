@@ -671,7 +671,10 @@ static int open_directory_path(const char *path)
 
 static kilixstate_result result_from_errno(int failure)
 {
-    if (failure == ELOOP || failure == ENOTDIR) return KILIXSTATE_SECURITY;
+    /* A symlink refused by O_NOFOLLOW: ELOOP on Linux, EMLINK on FreeBSD
+     * (open(2) never reports EMLINK on Linux, so the mapping is exact). */
+    if (failure == ELOOP || failure == EMLINK || failure == ENOTDIR)
+        return KILIXSTATE_SECURITY;
     if (failure == ENAMETOOLONG || failure == EINVAL)
         return KILIXSTATE_INVALID;
     return KILIXSTATE_IO_ERROR;

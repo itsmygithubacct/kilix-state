@@ -8,7 +8,9 @@ AR ?= ar
 INSTALL ?= install
 PYTHON ?= python3
 
-CPPFLAGS += -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -Iinclude
+# _XOPEN_SOURCE=700 is POSIX.1-2008 plus XSI (S_ISVTX and friends): glibc and
+# the BSDs agree on it, where a bare _POSIX_C_SOURCE hides XSI names on FreeBSD.
+CPPFLAGS += -D_XOPEN_SOURCE=700 -D_DEFAULT_SOURCE -Iinclude
 WARNINGS := \
 	-Wall -Wextra -Wpedantic -Wconversion -Wshadow \
 	-Wstrict-prototypes -Wmissing-prototypes -Wformat=2
