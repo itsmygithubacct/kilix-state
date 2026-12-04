@@ -26,8 +26,10 @@ corrupt records.
   `~/.local/share/<app_id>`), with an explicit `max_payload` of at most 16 MiB.
 - Crash-safe saves: private temporary file, `fsync()`, atomic rename,
   directory `fsync()`.
-- No symlinks followed on any path component; only regular files owned by
-  the caller are read.
+- No symlinks followed inside the data home: the app directory and the state
+  file refuse them, and only regular files owned by the caller are read. The
+  data home itself may be a symlink the user set up, if the directory it
+  resolves to is owned by the caller (or root) and is not writable by others.
 - An allocation-free codec (`kilix_state_codec.h`) for endian-stable payloads
   and version-migration dispatch.
 - A typed, pure-Python binding in [`python/`](python) over the same shared
@@ -89,15 +91,15 @@ and `max_payload`, then `kilixstate_store_init`, `kilixstate_load` /
 ```
  app ──kilixstate_save()──> header (magic, version, size, CRC32) + payload
                              │
-        open dir (O_NOFOLLOW, per component) ── 0700 app directory
+        open data home ── open app dir (O_NOFOLLOW) ── 0700 app directory
                              │
         write .tmp (0600) ── fsync ── renameat ── fsync(dir)
  app <─kilixstate_load()── check owner, regular file, max size, header, CRC
 ```
 
 The default record wraps the payload in a versioned header and a CRC32, so a
-torn or corrupted file is rejected rather than half-read. The store keeps a
-directory descriptor opened without following symlinks and does every
+torn or corrupted file is rejected rather than half-read. The store keeps an
+app-directory descriptor opened without following symlinks and does every
 operation relative to it. `KILIXSTATE_FORMAT_RAW` keeps the same filesystem
 discipline for an existing byte-for-byte format. Details, including the codec
 and migration tables: [docs/c-api.md](docs/c-api.md).

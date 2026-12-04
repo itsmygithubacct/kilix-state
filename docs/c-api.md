@@ -51,18 +51,25 @@ state and publish it only after successful validation. Scalar codec operations
 consume the complete value or leave their offset unchanged.
 
 State lives below `$XDG_DATA_HOME/<app_id>` when `XDG_DATA_HOME` is an
-absolute path, otherwise below `$HOME/.local/share/<app_id>`. Every path
-component is opened without following symlinks; the app directory is private
-mode 0700. App IDs and filenames are single conservative path components.
+absolute path, otherwise below `$HOME/.local/share/<app_id>`. That data home
+may be reached through symlinks the user set up (for example `~/.local/share`
+moved to another disk and linked back). Once it is open, it must be owned by
+the caller or root and must not be writable by group or others unless it is
+sticky. The app directory and the state file are opened without following
+symlinks; the app directory must be owned by the caller and is private mode
+0700. App IDs and filenames are single conservative path components.
 
 Tests, portable bundles, and embedding hosts can set
 `options.base_directory` to an absolute root. The app ID is still appended,
-and the override uses the same component-by-component no-symlink traversal;
-relative overrides are rejected.
+and the override follows the same rules: the root may be reached through
+symlinks and must pass the same ownership check, and everything below it is
+opened without following symlinks. Relative overrides are rejected.
 
 Legacy games and embedding hosts that already expose a full save-file override
-can instead set `options.absolute_path`. Its parent is opened without following
-symlinks, but existing parent permissions are never changed. Group- or
+can instead set `options.absolute_path`. Its parent folder may be reached
+through symlinks and must be owned by the caller or root; the file itself is
+opened without following symlinks. Existing parent permissions are never
+changed. Group- or
 world-writable parents must use the sticky bit (as `/tmp` does), the target
 must still be a regular file owned by the caller, and writes retain the same
 private temporary-file and atomic-replace contract.
