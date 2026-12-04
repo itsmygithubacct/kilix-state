@@ -132,11 +132,37 @@ static bool valid_filename(const char *filename)
     return true;
 }
 
-static int open_directory_path(const char *path)
+/*
+ * The base directory may be reached through symlinks the user set up (for
+ * example ~/.local/share moved to another disk and linked back). Once it is
+ * open, the directory itself must be one only its owner can change: owned by
+ * the effective user or root, and not writable by group or others unless it
+ * is sticky. Everything below the base is opened with O_NOFOLLOW.
+ */
+static bool trusted_base(int directory_fd)
+{
+    struct stat status;
+
+    if (fstat(directory_fd, &status) != 0 || !S_ISDIR(status.st_mode))
+        return false;
+    if (status.st_uid != geteuid() && status.st_uid != 0) return false;
+    return (status.st_mode & (S_IWGRP | S_IWOTH)) == 0 ||
+           (status.st_mode & S_ISVTX) != 0;
+}
+
+/*
+ * Opens (creating as needed) the directory at absolute path `path`. The
+ * first `trusted_length` bytes of the path name the base directory: its
+ * components follow symlinks, and the base must pass trusted_base(). Every
+ * later component is opened with O_NOFOLLOW. An untrusted base fails with
+ * ELOOP, which callers report as KILIXSTATE_SECURITY.
+ */
+static int open_directory_path(const char *path, size_t trusted_length)
 {
     char component[NAME_MAX + 1u];
     const char *cursor;
     int directory_fd;
+    bool base_checked = trusted_length <= 1u;
 
     if (path == NULL || path[0] != '/') {
         errno = EINVAL;
@@ -149,10 +175,20 @@ static int open_directory_path(const char *path)
         const char *end;
         size_t length;
         bool synchronize_entry = false;
+        int follow;
         int next_fd;
 
         while (*cursor == '/') ++cursor;
         if (*cursor == '\0') break;
+        if (!base_checked && (size_t)(cursor - path) >= trusted_length) {
+            if (!trusted_base(directory_fd)) {
+                (void)close(directory_fd);
+                errno = ELOOP;
+                return -1;
+            }
+            base_checked = true;
+        }
+        follow = base_checked ? O_NOFOLLOW : 0;
         end = strchr(cursor, '/');
         length = end != NULL ? (size_t)(end - cursor) : strlen(cursor);
         if (length == 0u || length > NAME_MAX ||
@@ -165,7 +201,7 @@ static int open_directory_path(const char *path)
         (void)memcpy(component, cursor, length);
         component[length] = '\0';
         next_fd = openat(directory_fd, component,
-                         O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+                         O_RDONLY | O_DIRECTORY | O_CLOEXEC | follow);
         if (next_fd < 0 && errno == ENOENT) {
             if (mkdirat(directory_fd, component, 0700) == 0)
                 synchronize_entry = true;
@@ -178,7 +214,7 @@ static int open_directory_path(const char *path)
                 return -1;
             }
             next_fd = openat(directory_fd, component,
-                             O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+                             O_RDONLY | O_DIRECTORY | O_CLOEXEC | follow);
         }
         if (next_fd < 0) {
             const int failure = errno;
@@ -197,6 +233,11 @@ static int open_directory_path(const char *path)
         (void)close(directory_fd);
         directory_fd = next_fd;
         cursor = end != NULL ? end + 1 : cursor + length;
+    }
+    if (!base_checked && !trusted_base(directory_fd)) {
+        (void)close(directory_fd);
+        errno = ELOOP;
+        return -1;
     }
     return directory_fd;
 }
@@ -231,6 +272,7 @@ kilixstate_result kilixstate_store_init(kilixstate_store *store,
     bool explicit_path;
     struct stat status;
     int length;
+    size_t trusted_length;
     int directory_fd;
 
     if (store == NULL) return KILIXSTATE_INVALID;
@@ -258,6 +300,7 @@ kilixstate_result kilixstate_store_init(kilixstate_store *store,
         (void)memcpy(directory, options->absolute_path, directory_length);
         directory[directory_length] = '\0';
         length = (int)directory_length;
+        trusted_length = directory_length;   /* the caller chose this folder */
     } else {
         if (!valid_component(options->app_id,
                              KILIXSTATE_FILENAME_CAPACITY) ||
@@ -285,13 +328,14 @@ kilixstate_result kilixstate_store_init(kilixstate_store *store,
             return KILIXSTATE_INVALID;
         while (length > 1 && base[(size_t)length - 1u] == '/')
             base[--length] = '\0';
+        trusted_length = (size_t)length;     /* the data home, not the app */
         length = snprintf(directory, sizeof directory, "%s/%s", base,
                           options->app_id);
         if (length < 0 || (size_t)length >= sizeof directory)
             return KILIXSTATE_INVALID;
     }
 
-    directory_fd = open_directory_path(directory);
+    directory_fd = open_directory_path(directory, trusted_length);
     if (directory_fd < 0) return result_from_errno(errno);
     if (fstat(directory_fd, &status) != 0) {
         const int failure = errno;
