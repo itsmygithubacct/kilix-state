@@ -384,6 +384,119 @@ static bool test_migrations(void)
     return true;
 }
 
+/* A data home reached through a symlink (say ~/.local/share moved to another
+ * disk and linked back) works, but only below a base its owner controls, and
+ * the app directory itself still may not be a symlink. */
+static bool save_and_reload(kilixstate_store *store)
+{
+    const unsigned char state[3] = {1u, 2u, 3u};
+    unsigned char loaded[3] = {0u, 0u, 0u};
+    size_t size = 0u;
+
+    CHECK(kilixstate_save(store, state, sizeof state) == KILIXSTATE_OK);
+    CHECK(kilixstate_load(store, loaded, sizeof loaded, &size) ==
+          KILIXSTATE_OK);
+    CHECK(size == sizeof state && memcmp(loaded, state, sizeof state) == 0);
+    return true;
+}
+
+static bool test_symlinked_data_home(const char *root)
+{
+    kilixstate_options options;
+    kilixstate_store store;
+    char real_home[1024];
+    char linked_home[1024];
+    char path[KILIXSTATE_PATH_CAPACITY];
+    char target[KILIXSTATE_PATH_CAPACITY];
+    char fake_home[1024];
+    char local_dir[2048];
+    char share_link[KILIXSTATE_PATH_CAPACITY];
+    const char *saved_home = getenv("HOME");
+    char home_copy[KILIXSTATE_PATH_CAPACITY];
+    struct stat status;
+
+    (void)snprintf(home_copy, sizeof home_copy, "%s",
+                   saved_home != NULL ? saved_home : "");
+    (void)snprintf(real_home, sizeof real_home, "%s/real-home", root);
+    (void)snprintf(linked_home, sizeof linked_home, "%s/linked-home", root);
+    CHECK(mkdir(real_home, 0700) == 0);
+    CHECK(symlink(real_home, linked_home) == 0);
+
+    /* XDG_DATA_HOME is a symlink to a private directory: allowed. */
+    CHECK(setenv("XDG_DATA_HOME", linked_home, 1) == 0);
+    kilixstate_options_init(&options);
+    options.app_id = "linked-game";
+    options.filename = "save.state";
+    CHECK(kilixstate_store_init(&store, &options) == KILIXSTATE_OK);
+    CHECK(save_and_reload(&store));
+    kilixstate_store_close(&store);
+    (void)snprintf(path, sizeof path, "%s/linked-game/save.state", real_home);
+    CHECK(lstat(path, &status) == 0 && S_ISREG(status.st_mode));
+    CHECK(unlink(path) == 0);
+
+    /* The same base passed as base_directory: allowed. */
+    CHECK(setenv("XDG_DATA_HOME", root, 1) == 0);
+    options.base_directory = linked_home;
+    CHECK(kilixstate_store_init(&store, &options) == KILIXSTATE_OK);
+    CHECK(save_and_reload(&store));
+    kilixstate_store_close(&store);
+    CHECK(unlink(path) == 0);
+    (void)snprintf(path, sizeof path, "%s/linked-game", real_home);
+    CHECK(rmdir(path) == 0);
+
+    /* Below a symlinked base, a symlinked app directory is still refused. */
+    (void)snprintf(target, sizeof target, "%s/elsewhere", real_home);
+    (void)snprintf(path, sizeof path, "%s/evil-game", real_home);
+    CHECK(mkdir(target, 0700) == 0);
+    CHECK(symlink(target, path) == 0);
+    options.app_id = "evil-game";
+    CHECK(kilixstate_store_init(&store, &options) == KILIXSTATE_SECURITY);
+    CHECK(unlink(path) == 0);
+    CHECK(rmdir(target) == 0);
+
+    /* A base others can write to is refused unless it is sticky. */
+    options.app_id = "linked-game";
+    CHECK(chmod(real_home, 0777) == 0);
+    CHECK(kilixstate_store_init(&store, &options) == KILIXSTATE_SECURITY);
+    CHECK(chmod(real_home, 0770) == 0);
+    CHECK(kilixstate_store_init(&store, &options) == KILIXSTATE_SECURITY);
+    CHECK(chmod(real_home, 01777) == 0);
+    CHECK(kilixstate_store_init(&store, &options) == KILIXSTATE_OK);
+    kilixstate_store_close(&store);
+    CHECK(chmod(real_home, 0700) == 0);
+    (void)snprintf(path, sizeof path, "%s/linked-game", real_home);
+    CHECK(rmdir(path) == 0);
+
+    /* No XDG_DATA_HOME: $HOME/.local/share is a symlink to the real one. */
+    (void)snprintf(fake_home, sizeof fake_home, "%s/fake-home", root);
+    (void)snprintf(local_dir, sizeof local_dir, "%s/.local", fake_home);
+    (void)snprintf(share_link, sizeof share_link, "%s/share", local_dir);
+    CHECK(mkdir(fake_home, 0700) == 0);
+    CHECK(mkdir(local_dir, 0700) == 0);
+    CHECK(symlink(real_home, share_link) == 0);
+    CHECK(unsetenv("XDG_DATA_HOME") == 0);
+    CHECK(setenv("HOME", fake_home, 1) == 0);
+    options.base_directory = NULL;
+    CHECK(kilixstate_store_init(&store, &options) == KILIXSTATE_OK);
+    CHECK(save_and_reload(&store));
+    kilixstate_store_close(&store);
+    (void)snprintf(path, sizeof path, "%s/linked-game/save.state", real_home);
+    CHECK(lstat(path, &status) == 0 && S_ISREG(status.st_mode));
+    CHECK(unlink(path) == 0);
+    (void)snprintf(path, sizeof path, "%s/linked-game", real_home);
+    CHECK(rmdir(path) == 0);
+
+    CHECK(home_copy[0] == '\0' ? unsetenv("HOME") == 0
+                               : setenv("HOME", home_copy, 1) == 0);
+    CHECK(setenv("XDG_DATA_HOME", root, 1) == 0);
+    CHECK(unlink(share_link) == 0);
+    CHECK(rmdir(local_dir) == 0);
+    CHECK(rmdir(fake_home) == 0);
+    CHECK(unlink(linked_home) == 0);
+    CHECK(rmdir(real_home) == 0);
+    return true;
+}
+
 int main(void)
 {
     char root_template[] = "/tmp/kilix-state-test-XXXXXX";
@@ -392,6 +505,7 @@ int main(void)
     if (root == NULL || setenv("XDG_DATA_HOME", root, 1) != 0 ||
         !test_crc_record_and_atomic_replace(root) ||
         !test_raw_compatibility() || !test_symlink_defenses(root) ||
+        !test_symlinked_data_home(root) ||
         !test_validation() || !test_explicit_base_directory(root) ||
         !test_absolute_path_compatibility(root) || !test_codec() ||
         !test_migrations() || rmdir(root) != 0 ||
